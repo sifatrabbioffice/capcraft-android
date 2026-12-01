@@ -16,6 +16,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   GGML_NATIVE: "OFF"
+  LC_ALL: en_US.UTF-8
 
 jobs:
   ipa:
@@ -87,6 +88,7 @@ jobs:
       - name: Build
         env:
           VERSION: ${{ steps.v.outputs.version }}
+          BUILD_NUMBER: ${{ github.run_number }}
         run: |
           cd src
           eval "$(scripts/mobile-env.sh aarch64-apple-ios)"
@@ -98,11 +100,14 @@ jobs:
             -destination 'generic/platform=iOS' \
             -archivePath "$PWD/build/capcraft.xcarchive" \
             MARKETING_VERSION="$VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
             archive
           if find build/capcraft.xcarchive/Products/Applications -maxdepth 3 -name '_CodeSignature' | grep -q .; then
             echo "::error::the IPA was signed; it must stay unsigned"
@@ -154,3 +159,6 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" \
             --notes "## What's Changed
 
+          > This IPA is **unsigned**. Install it with a side-loading tool (AltStore, SideStore, Sideloadly, TrollStore, …) which signs it at install time." \
+            -- dist/*
+          echo "Draft **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
