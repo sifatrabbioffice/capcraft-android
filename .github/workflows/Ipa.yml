@@ -1,20 +1,25 @@
-# Release pipeline: pushing a version tag (v0.0.1-beta, v0.2.0, v1.0.0-rc.1, …) builds the IPA (for
-# 64-bit ARM iPhones) unsigned and makes it a draft GitHub release named after the tag, with an
-# empty "What's Changed" section. Fill that in on GitHub and publish the draft: it becomes the
-# latest release (betas too: while the app is in beta, every release is one).
+# Release pipeline (iOS): pushing a version tag (v0.0.1-beta, v0.2.0, v1.0.0-rc.1, …) builds the
+# IPA (for 64-bit ARM iPhones) UNSIGNED and makes it a draft GitHub release named after the tag,
+# with an empty "What's Changed" section. Fill that in on GitHub and publish the draft: it becomes
+# the latest release (betas too: while the app is in beta, every release is one).
 #
-# The IPA is unsigned: it will not install as-is from the App Store or TestFlight, but it works
-# with side-loading tools (AltStore, SideStore, Sideloadly, TrollStore, …) which sign it at install
+# The IPA is unsigned on purpose: it will not install from the App Store or TestFlight, but works
+# with side-loading tools (AltStore, SideStore, Sideloadly, TrollStore, …) that sign it at install
 # time. Nothing secret is needed to build it.
 #
-# A manual run (Actions › Release › Run workflow) is a dry run: it builds the IPA at the version in
-# the Xcode project and keeps it as the run's artifact, and releases nothing.
+# A manual run (Actions › Release (iOS) › Run workflow) is a dry run: it builds the IPA at the
+# version in the Xcode project and keeps it as the run's artifact, and releases nothing.
 #
 # The engine needs two native libraries a phone build cannot fetch from crates.io: FFmpeg, built
-# from source by src/scripts/ffmpeg-mobile.sh (cached, keyed by the script and the runner image),
-# and the sherpa-onnx runtime, fetched by src/scripts/sherpa-mobile.sh. src/scripts/mobile-env.sh
-# then names both for the build.
-name: Release
+# from source by src/scripts/ffmpeg-mobile.sh (cached, keyed by the script), and the sherpa-onnx
+# runtime, fetched by src/scripts/sherpa-mobile.sh. src/scripts/mobile-env.sh then names both for
+# the build.
+#
+# NOTE: this assumes the repo contains an iOS Xcode project at
+#   src/crates/capcraft-ios/ios/capcraft.xcodeproj  (scheme "capcraft")
+# with MARKETING_VERSION in the target's build settings, and the Rust engine building for
+#   aarch64-apple-ios.
+name: Release (iOS)
 
 on:
   push:
@@ -25,7 +30,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-ios-${{ github.ref }}
   # never cancel a release halfway; a newer push waits its turn
   cancel-in-progress: false
 
@@ -175,4 +180,6 @@ jobs:
 
       - name: Draft the release
         run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "## What's Changed
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "## What's Changed
+
