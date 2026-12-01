@@ -1,24 +1,3 @@
-# Release pipeline (iOS): pushing a version tag (v0.0.1-beta, v0.2.0, v1.0.0-rc.1, …) builds the
-# IPA (for 64-bit ARM iPhones) UNSIGNED and makes it a draft GitHub release named after the tag,
-# with an empty "What's Changed" section. Fill that in on GitHub and publish the draft: it becomes
-# the latest release (betas too: while the app is in beta, every release is one).
-#
-# The IPA is unsigned on purpose: it will not install from the App Store or TestFlight, but works
-# with side-loading tools (AltStore, SideStore, Sideloadly, TrollStore, …) that sign it at install
-# time. Nothing secret is needed to build it.
-#
-# A manual run (Actions › Release (iOS) › Run workflow) is a dry run: it builds the IPA at the
-# version in the Xcode project and keeps it as the run's artifact, and releases nothing.
-#
-# The engine needs two native libraries a phone build cannot fetch from crates.io: FFmpeg, built
-# from source by src/scripts/ffmpeg-mobile.sh (cached, keyed by the script), and the sherpa-onnx
-# runtime, fetched by src/scripts/sherpa-mobile.sh. src/scripts/mobile-env.sh then names both for
-# the build.
-#
-# NOTE: this assumes the repo contains an iOS Xcode project at
-#   src/crates/capcraft-ios/ios/capcraft.xcodeproj  (scheme "capcraft")
-# with MARKETING_VERSION in the target's build settings, and the Rust engine building for
-#   aarch64-apple-ios.
 name: Release (iOS)
 
 on:
@@ -31,23 +10,20 @@ permissions:
 
 concurrency:
   group: release-ios-${{ github.ref }}
-  # never cancel a release halfway; a newer push waits its turn
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  # ggml (whisper.cpp) compiles to the portable baseline for the architecture, NEON on ARM, rather
-  # than to whatever the build machine has
   GGML_NATIVE: "OFF"
 
 jobs:
   ipa:
     name: IPA
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
 
       - name: Xcode
         run: |
@@ -71,26 +47,22 @@ jobs:
             echo "::error::'$v' is not a version like 1.2.3 or 1.2.3-beta"
             exit 1
           fi
-          # the tag must be the version the Xcode project names
           if [ "$v" != "$listed" ]; then
-            echo "::error::the tag is v$v but MARKETING_VERSION is $listed: set it (and CURRENT_PROJECT_VERSION) before tagging"
+            echo "::error::the tag is v$v but MARKETING_VERSION is $listed: set it before tagging"
             exit 1
           fi
           echo "version=$v" >>"$GITHUB_OUTPUT"
           echo "### v$v (\`${GITHUB_SHA::9}\`)" >>"$GITHUB_STEP_SUMMARY"
 
-      # the Rust release src/rust-toolchain.toml names, with the phone's standard library
       - name: Install Rust
         working-directory: src
         run: |
           rustup toolchain install
           rustup target add aarch64-apple-ios
 
-      # restored and saved as two steps, so the FFmpeg build is kept the moment it finishes,
-      # whatever happens to the Rust build after it
       - name: FFmpeg for iOS (cached)
         id: ffmpeg
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@v4
         with:
           path: src/vendor/ffmpeg/aarch64-apple-ios
           key: ffmpeg-aarch64-apple-ios-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/scripts/ffmpeg-mobile.sh') }}
@@ -99,7 +71,7 @@ jobs:
         run: src/scripts/ffmpeg-mobile.sh aarch64-apple-ios
       - name: FFmpeg for iOS (save)
         if: steps.ffmpeg.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
+        uses: actions/cache/save@v4
         with:
           path: src/vendor/ffmpeg/aarch64-apple-ios
           key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
@@ -119,7 +91,6 @@ jobs:
           cd src
           eval "$(scripts/mobile-env.sh aarch64-apple-ios)"
           cd crates/capcraft-ios/ios
-          # No signing: the .ipa is side-loaded, and the side-loading tool signs at install time.
           xcodebuild \
             -project capcraft.xcodeproj \
             -scheme capcraft \
@@ -156,7 +127,7 @@ jobs:
             echo "    $(basename "$ipa") ($(du -h "$ipa" | cut -f1)), unsigned" >>"$GITHUB_STEP_SUMMARY"
           done
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v4
         with:
           name: release-ipa
           path: dist/*
@@ -173,7 +144,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v4
         with:
           name: release-ipa
           path: dist
