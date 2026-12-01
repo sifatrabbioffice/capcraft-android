@@ -1,1 +1,178 @@
+# Release pipeline: pushing a version tag (v0.0.1-beta, v0.2.0, v1.0.0-rc.1, …) builds the IPA (for
+# 64-bit ARM iPhones) unsigned and makes it a draft GitHub release named after the tag, with an
+# empty "What's Changed" section. Fill that in on GitHub and publish the draft: it becomes the
+# latest release (betas too: while the app is in beta, every release is one).
+#
+# The IPA is unsigned: it will not install as-is from the App Store or TestFlight, but it works
+# with side-loading tools (AltStore, SideStore, Sideloadly, TrollStore, …) which sign it at install
+# time. Nothing secret is needed to build it.
+#
+# A manual run (Actions › Release › Run workflow) is a dry run: it builds the IPA at the version in
+# the Xcode project and keeps it as the run's artifact, and releases nothing.
+#
+# The engine needs two native libraries a phone build cannot fetch from crates.io: FFmpeg, built
+# from source by src/scripts/ffmpeg-mobile.sh (cached, keyed by the script and the runner image),
+# and the sherpa-onnx runtime, fetched by src/scripts/sherpa-mobile.sh. src/scripts/mobile-env.sh
+# then names both for the build.
+name: Release
 
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  # never cancel a release halfway; a newer push waits its turn
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # ggml (whisper.cpp) compiles to the portable baseline for the architecture, NEON on ARM, rather
+  # than to whatever the build machine has
+  GGML_NATIVE: "OFF"
+
+jobs:
+  ipa:
+    name: IPA
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Xcode
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - id: v
+        name: Resolve version
+        working-directory: src/crates/capcraft-ios/ios
+        run: |
+          listed="$(xcodebuild -project capcraft.xcodeproj -scheme capcraft -showBuildSettings -sdk iphoneos 2>/dev/null \
+            | grep -E '^[[:space:]]*MARKETING_VERSION[[:space:]]*=' \
+            | head -n1 \
+            | sed -E 's/^[^=]+=[[:space:]]*//')"
+          if [ -z "$listed" ]; then
+            echo "::error::could not read MARKETING_VERSION from the Xcode project"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
+          if ! printf '%s' "$v" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
+            echo "::error::'$v' is not a version like 1.2.3 or 1.2.3-beta"
+            exit 1
+          fi
+          # the tag must be the version the Xcode project names
+          if [ "$v" != "$listed" ]; then
+            echo "::error::the tag is v$v but MARKETING_VERSION is $listed: set it (and CURRENT_PROJECT_VERSION) before tagging"
+            exit 1
+          fi
+          echo "version=$v" >>"$GITHUB_OUTPUT"
+          echo "### v$v (\`${GITHUB_SHA::9}\`)" >>"$GITHUB_STEP_SUMMARY"
+
+      # the Rust release src/rust-toolchain.toml names, with the phone's standard library
+      - name: Install Rust
+        working-directory: src
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-ios
+
+      # restored and saved as two steps, so the FFmpeg build is kept the moment it finishes,
+      # whatever happens to the Rust build after it
+      - name: FFmpeg for iOS (cached)
+        id: ffmpeg
+        uses: actions/cache/restore@v5
+        with:
+          path: src/vendor/ffmpeg/aarch64-apple-ios
+          key: ffmpeg-aarch64-apple-ios-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/scripts/ffmpeg-mobile.sh') }}
+      - name: FFmpeg for iOS
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: src/scripts/ffmpeg-mobile.sh aarch64-apple-ios
+      - name: FFmpeg for iOS (save)
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: src/vendor/ffmpeg/aarch64-apple-ios
+          key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
+
+      - name: sherpa-onnx for iOS
+        run: src/scripts/sherpa-mobile.sh aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src
+          key: release-ios
+
+      - name: Build
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          cd src
+          eval "$(scripts/mobile-env.sh aarch64-apple-ios)"
+          cd crates/capcraft-ios/ios
+          # No signing: the .ipa is side-loaded, and the side-loading tool signs at install time.
+          xcodebuild \
+            -project capcraft.xcodeproj \
+            -scheme capcraft \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/capcraft.xcarchive" \
+            MARKETING_VERSION="$VERSION" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive
+          if find build/capcraft.xcarchive/Products/Applications -maxdepth 3 -name '_CodeSignature' | grep -q .; then
+            echo "::error::the IPA was signed; it must stay unsigned"
+            exit 1
+          fi
+          app="$(find build/capcraft.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -n1)"
+          if [ -z "$app" ]; then echo "::error::no .app inside the xcarchive"; exit 1; fi
+          mkdir -p "$GITHUB_WORKSPACE/dist/Payload"
+          cp -R "$app" "$GITHUB_WORKSPACE/dist/Payload/"
+          cd "$GITHUB_WORKSPACE/dist"
+          zip -qry "capcraft-ios-$VERSION.ipa" Payload
+          rm -rf Payload
+
+      - name: IPA
+        run: |
+          echo >>"$GITHUB_STEP_SUMMARY"
+          for ipa in dist/*.ipa; do
+            if ! unzip -l "$ipa" | grep -q 'Payload/.*\.app/Info\.plist'; then
+              echo "::error::$ipa has no app bundle in Payload/"
+              exit 1
+            fi
+            echo "    $(basename "$ipa") ($(du -h "$ipa" | cut -f1)), unsigned" >>"$GITHUB_STEP_SUMMARY"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-ipa
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: ipa
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-ipa
+          path: dist
+
+      - name: Draft the release
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "## What's Changed
